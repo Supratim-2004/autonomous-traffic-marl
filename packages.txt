@@ -1,1 +1,17 @@
 procps
+libxrender1
+libx11-6
+libxext6
+libxft2
+libxi6
+libxcursor1
+libxfixes3
+libxrandr2
+libxinerama1
+libxcb1
+libsm6
+libice6
+libfontconfig1
+libfreetype6
+libgl1
+libglu1-mesa
