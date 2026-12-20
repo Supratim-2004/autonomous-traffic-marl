@@ -1,16 +1,26 @@
 import glob
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import time
+
+# ==============================================================================
+# FIX WORKING DIRECTORY & IMPORTS FOR STREAMLIT CLOUD + LOCAL RUNS
+# ==============================================================================
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+os.chdir(APP_DIR)
+if APP_DIR not in sys.path:
+    sys.path.insert(0, APP_DIR)
+
 import numpy as np
 import pandas as pd
 import streamlit as st
 import torch
 
 # ==============================================================================
-# AUTO-CONFIGURE SUMO_HOME & PATH (Supports pip-installed eclipse-sumo on Windows)
+# AUTO-CONFIGURE SUMO_HOME & PATH (Supports pip-installed eclipse-sumo)
 # ==============================================================================
 try:
     import sumo
@@ -83,35 +93,78 @@ DIR_LABELS = ["North", "East", "South", "West"]
 # ==============================================================================
 # HELPERS
 # ==============================================================================
+def resolve_project_file(path_str: str) -> str:
+    """Resolves file paths cleanly whether run from repo root or app folder."""
+    if os.path.exists(path_str):
+        return path_str
+    candidate = os.path.join(APP_DIR, path_str)
+    if os.path.exists(candidate):
+        return candidate
+    folder_name = os.path.basename(APP_DIR)
+    prefix = folder_name + "/"
+    if path_str.startswith(prefix):
+        stripped = os.path.join(APP_DIR, path_str[len(prefix):])
+        if os.path.exists(stripped):
+            return stripped
+    return path_str
+
+
 def find_sumo_config() -> str:
-    matches = glob.glob("sumo_sim/*.sumocfg") + glob.glob("*.sumocfg")
-    return matches[0].replace("\\", "/") if matches else "sumo_sim/grid3x3.sumocfg"
+    matches = glob.glob(os.path.join(APP_DIR, "sumo_sim", "*.sumocfg")) + glob.glob(
+        os.path.join(APP_DIR, "*.sumocfg")
+    )
+    if matches:
+        return os.path.relpath(matches[0], APP_DIR).replace("\\", "/")
+    return "sumo_sim/grid3x3.sumocfg"
+
+
+def find_sumo_binary(use_gui: bool) -> str:
+    binary_name = "sumo-gui" if use_gui else "sumo"
+    found = shutil.which(binary_name)
+    if found:
+        return found
+    try:
+        import sumo
+        bin_dir = os.path.join(os.path.dirname(sumo.__file__), "bin")
+        for ext in ("", ".exe"):
+            candidate = os.path.join(bin_dir, binary_name + ext)
+            if os.path.exists(candidate):
+                return candidate
+    except ImportError:
+        pass
+    return binary_name
 
 
 @st.cache_resource
 def load_trained_d3qn(weights_path: str):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = DuelingDQN(state_dim=STATE_DIM, action_dim=ACTION_DIM).to(device)
-    if os.path.exists(weights_path):
+    resolved_weights = resolve_project_file(weights_path)
+    if os.path.exists(resolved_weights):
         try:
-            state_dict = torch.load(weights_path, map_location=device, weights_only=True)
+            state_dict = torch.load(resolved_weights, map_location=device, weights_only=True)
         except TypeError:
-            state_dict = torch.load(weights_path, map_location=device)
+            state_dict = torch.load(resolved_weights, map_location=device)
         model.load_state_dict(state_dict)
     model.eval()
     return model, device
 
 
 def start_sumo_env(env: SumoTrafficGridEnv, use_gui: bool):
-    """Starts SUMO or SUMO-GUI safely across Windows, macOS, and Linux."""
-    if not os.path.exists(env.sumocfg_path):
+    """Starts SUMO or SUMO-GUI safely across Windows, macOS, and Linux/Cloud."""
+    resolved_cfg = resolve_project_file(env.sumocfg_path)
+    if not os.path.exists(resolved_cfg):
         raise FileNotFoundError(f"Could not find SUMO config at: {env.sumocfg_path}")
+    env.sumocfg_path = resolved_cfg
 
-    if platform.system() == "Windows":
-        subprocess.run(["taskkill", "/F", "/IM", "sumo.exe"], capture_output=True)
-        subprocess.run(["taskkill", "/F", "/IM", "sumo-gui.exe"], capture_output=True)
-    else:
-        subprocess.run(["pkill", "-9", "sumo"], capture_output=True)
+    try:
+        if platform.system() == "Windows":
+            subprocess.run(["taskkill", "/F", "/IM", "sumo.exe"], capture_output=True)
+            subprocess.run(["taskkill", "/F", "/IM", "sumo-gui.exe"], capture_output=True)
+        else:
+            subprocess.run(["pkill", "-9", "sumo"], capture_output=True)
+    except Exception:
+        pass
 
     try:
         traci.close()
@@ -120,7 +173,7 @@ def start_sumo_env(env: SumoTrafficGridEnv, use_gui: bool):
     if hasattr(traci, "_connections"):
         traci._connections.clear()
 
-    binary = "sumo-gui" if use_gui else "sumo"
+    binary = find_sumo_binary(use_gui)
     cmd = [binary, "-c", env.sumocfg_path, "--no-warnings", "true", "--no-step-log", "true"]
     if use_gui:
         cmd.append("--start")
@@ -253,7 +306,7 @@ def step_simulation(policy_mode: str):
                 0,
                 {
                     "Step": step_num,
-                    "Intersection": tid if (tid := tls) else tls,
+                    "Intersection": tls,
                     "Selected Phase": PHASE_LABELS[final_action],
                     "BDI Trigger": reason,
                 },
@@ -326,14 +379,14 @@ with st.sidebar:
             "Fixed-Time Baseline (30s Cycle)",
         ],
         index=0,
-        help="Switch mid-simulation to show your guide how MARL drains queues compared to fixed timers.",
+        help="Switch mid-simulation to show how MARL drains queues compared to fixed timers.",
     )
 
     st.divider()
     st.subheader("Simulation Settings")
     sumocfg_path = st.text_input("SUMO Config (.sumocfg)", value=find_sumo_config())
     weights_path = st.text_input("Model Weights (.pt)", value="ps_d3qn_traffic_model.pt")
-    use_gui = st.checkbox("Open SUMO-GUI Window", value=False)
+    use_gui = st.checkbox("Open SUMO-GUI Window (Local Only)", value=False)
     step_delay = st.slider("UI Refresh Delay (sec)", min_value=0.0, max_value=1.0, value=0.10, step=0.05)
 
     col_init, col_step = st.columns(2)
@@ -379,8 +432,8 @@ k1, k2, k3, k4, k5 = st.columns(5)
 k1.metric("Simulation Step", f"{st.session_state.step_count} / 720", f"{st.session_state.step_count * 5}s sim time")
 k2.metric(
     "Mean Wait / TLS",
-    f"{latest_wait:.2f} s" if st.session_state.history else "2.52 s (Eval)",
-    delta=f"{wait_delta} s vs Fixed" if wait_delta is not None else "-87.6% vs Fixed",
+    f"{latest_wait:.2f} s" if st.session_state.history else "2.54 s (Eval)",
+    delta=f"{wait_delta} s vs Fixed" if wait_delta is not None else "-87.5% vs Fixed",
     delta_color="inverse",
 )
 k3.metric("Halted Vehicles", f"{latest_halted}")
@@ -446,18 +499,20 @@ with tab_bench:
                 "Emergency Vehicle Preemption",
             ],
             "30s Fixed-Time Baseline": ["20.29 s", "-7,080.17", "1.90 (Static Eval)", "None"],
-            "Cooperative MARL (D3QN + BDI)": ["2.52 s (-87.6%)", "-1,875.35 (+73.5%)", "1.61 → 0.67 (-58.4%)", "Instant Override"],
+            "Cooperative MARL (D3QN + BDI)": ["2.54 s (-87.5%)", "-1,930.67 (+72.7%)", "1.59 → 0.65 (-59.1%)", "Instant Override"],
         }
     )
     st.table(bench_df)
 
     c1, c2 = st.columns(2)
     with c1:
-        if os.path.exists("training_results.png"):
-            st.image("training_results.png", caption="Training Convergence Across 12 Episodes", use_container_width=True)
+        img1 = resolve_project_file("training_results.png")
+        if os.path.exists(img1):
+            st.image(img1, caption="Training Convergence Across 12 Episodes", use_container_width=True)
     with c2:
-        if os.path.exists("baseline_vs_marl.png"):
-            st.image("baseline_vs_marl.png", caption="1-Hour Fixed-Time vs. Cooperative D3QN", use_container_width=True)
+        img2 = resolve_project_file("baseline_vs_marl.png")
+        if os.path.exists(img2):
+            st.image(img2, caption="1-Hour Fixed-Time vs. Cooperative D3QN", use_container_width=True)
 
 with tab_arch:
     st.subheader("44-Feature Agent Observation Vector")
